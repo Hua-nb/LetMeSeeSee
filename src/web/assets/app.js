@@ -580,9 +580,10 @@ document.getElementById('btnInteractive').onclick = async ()=>{
       fetch('/app.js').then(r=>r.text()),
       fetch('/style.css').then(r=>r.text()),
     ]);
-    // 数据内嵌：JSON 字符串里的 "</" 转义为 "<\/"（JSON 合法转义，防 </script> 逃逸）
-    const data = JSON.stringify(REPORT).replace(/<\//g, '<\/');
-    const jsCode = js.replace(/<\/script/gi, '<\/script');
+    // 数据内嵌：JSON 字符串里的 "</" 转义为 "<\/"（JS 字符串合法转义，防 </script> 逃逸）。
+    // 注意替换串必须是 '<\\/'——写成 '<\/' 会求值成 '</' 变成空操作（曾致导出报告脚本被截断全坏）
+    const data = JSON.stringify(REPORT).replace(/<\//g, '<\\/');
+    const jsCode = js.replace(/<\/script/gi, '<\\/script');
     const host = REPORT.sysinfo?.hostname || 'HOST';
     const st = (REPORT.sysinfo?.scan_time || '').replace(/[-: ]/g,'').slice(0,14);
     const out = html
