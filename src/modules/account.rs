@@ -49,6 +49,31 @@ pub struct AcctInfo {
     pub name: String,
     pub rid: u32,
     pub key_ft: Option<u64>,
+    /// SAM F 值解出的最后登录 FILETIME（0=从未登录；None=未解出/无 F 值）
+    pub f_last_logon: Option<u64>,
+    /// SAM F 值解出的密码最后修改 FILETIME
+    pub f_pwd_last_set: Option<u64>,
+}
+
+/// SAM F 值（Users\{RID}\F 二进制）→ (最后登录, 密码最后修改)。
+/// 布局（多源取证文献一致）：+0x08 最后登录 FILETIME、+0x18 密码最后修改、
+/// +0x30 RID(u32)。以 +0x30 与键名 RID 自校验——不符则整体不采信（布局随
+/// 版本变化时不产出错误时间）。FILETIME 0 = 从未；超出合理年代范围视为无效。
+pub fn parse_f_value(b: &[u8], expected_rid: u32) -> Option<(Option<u64>, Option<u64>)> {
+    if b.len() < 0x34 {
+        return None;
+    }
+    let rid_in_f = u32::from_le_bytes(b[0x30..0x34].try_into().ok()?);
+    if rid_in_f != expected_rid {
+        return None;
+    }
+    // 合理年代：约 1980-2140（FILETIME 100ns）；范围外视为布局错位产生的垃圾
+    let plausible = |ft: u64| -> Option<u64> {
+        (ft == 0 || (120_000_000_000_000_000..=170_000_000_000_000_000).contains(&ft)).then_some(ft)
+    };
+    let logon = plausible(u64::from_le_bytes(b[0x08..0x10].try_into().ok()?));
+    let pwd = plausible(u64::from_le_bytes(b[0x18..0x20].try_into().ok()?));
+    Some((logon, pwd))
 }
 
 /// 从 Names\<名称> 键默认值二进制块中匹配已知 RID（布局无公开稳定偏移，集合匹配自校验）
@@ -120,6 +145,27 @@ pub fn collect_accounts(hive: &Hive, hive_bytes: &[u8]) -> Vec<AcctInfo> {
     }
     let known: Vec<u32> = rid_keys.iter().map(|(r, _)| *r).collect();
 
+    // F 值：Users\{RID}\F 二进制 → 最后登录/密码最后修改（带 RID 自校验）
+    let mut f_times: std::collections::HashMap<u32, (Option<u64>, Option<u64>)> =
+        std::collections::HashMap::new();
+    for (rid, k) in &rid_keys {
+        let path = format!(r"{}\{k}", users_path.0);
+        let Ok(values) = hive.list_values(&path) else {
+            continue;
+        };
+        for (vn, v) in &values {
+            if vn == "F" {
+                if let RegValue::Binary(b) = v {
+                    if let Some(t) = parse_f_value(b, *rid) {
+                        f_times.insert(*rid, t);
+                    } else {
+                        // RID 自校验失败：如实记录，不产出可能错误的时间
+                    }
+                }
+            }
+        }
+    }
+
     let mut out = Vec::new();
     if let Ok(names) = hive.list_subkeys(&names_path) {
         for n in names {
@@ -139,10 +185,15 @@ pub fn collect_accounts(hive: &Hive, hive_bytes: &[u8]) -> Vec<AcctInfo> {
                 .ok()
                 .and_then(|node| nk_timestamp(hive_bytes, node.offset()))
                 .or_else(|| rid_ft.iter().find(|(r, _)| Some(*r) == rid).and_then(|(_, f)| *f));
+            let (f_last_logon, f_pwd_last_set) = rid
+                .and_then(|r| f_times.get(&r).copied())
+                .unwrap_or((None, None));
             out.push(AcctInfo {
                 name: n,
                 rid: rid.unwrap_or(0),
                 key_ft: ft,
+                f_last_logon,
+                f_pwd_last_set,
             });
         }
     }
@@ -372,6 +423,8 @@ impl Collector for AccountCollector {
                     name: u.name.clone(),
                     rid: u.rid,
                     key_ft: None,
+                    f_last_logon: None,
+                    f_pwd_last_set: None,
                 });
             }
         }
@@ -440,7 +493,19 @@ impl Collector for AccountCollector {
             let key_time = a
                 .key_ft
                 .and_then(filetime_to_local);
-            let last_logon = ps.map(|u| u.last_logon.clone()).unwrap_or_default();
+            // 时间字段优先级：SAM F 值（权威）> PowerShell 补充 > —
+            // FILETIME 0 = 从未（登录/设置过密码），是有效取证信息不是缺失
+            let ft_str = |ft: &Option<u64>| match ft {
+                Some(0) => Some("从未".to_string()),
+                Some(v) => filetime_to_local(*v),
+                None => None,
+            };
+            let last_logon = ft_str(&a.f_last_logon)
+                .or_else(|| ps.map(|u| u.last_logon.clone()).filter(|x| !x.is_empty()))
+                .unwrap_or_default();
+            let pwd_last_set = ft_str(&a.f_pwd_last_set)
+                .or_else(|| ps.map(|u| u.password_last_set.clone()).filter(|x| !x.is_empty()))
+                .unwrap_or_default();
             let enable_txt = match ps.and_then(|u| u.enabled) {
                 Some(true) => "启用",
                 Some(false) => "禁用",
@@ -458,10 +523,15 @@ impl Collector for AccountCollector {
                 "—（未建立配置）".to_string()
             };
 
-            // 时间优先级：SAM 键最后写入 > PS 最后登录（如实标注来源）
-            let (time, time_src) = match (&key_time, &last_logon) {
-                (Some(t), _) => (t.clone(), "键最后写入"),
-                (None, l) if !l.is_empty() => (format!("{l}.000"), "最后登录时间"),
+            // 时间优先级：SAM F 最后登录 > Names 键最后写入（≈创建）> PS 最后登录
+            let f_logon_time = match &a.f_last_logon {
+                Some(0) | None => None,
+                Some(v) => filetime_to_local(*v),
+            };
+            let (time, time_src) = match (&f_logon_time, &key_time, &last_logon) {
+                (Some(t), _, _) => (t.clone(), "SAM 最后登录"),
+                (None, Some(t), _) => (t.clone(), "键最后写入（≈创建/最后修改）"),
+                (None, None, l) if !l.is_empty() => (format!("{l}.000"), "最后登录时间"),
                 _ => ("（无时间戳）".into(), ""),
             };
             let tag = if suspicious {
@@ -485,7 +555,13 @@ impl Collector for AccountCollector {
                         parts.push(grp_txt.clone());
                     }
                     if !last_logon.is_empty() {
-                        parts.push(format!("最后登录 {last_logon}"));
+                        parts.push(format!("最后登录 {last_logon}（SAM F）"));
+                    }
+                    if !pwd_last_set.is_empty() {
+                        parts.push(format!("密码修改 {pwd_last_set}（SAM F）"));
+                    }
+                    if let Some(kt) = &key_time {
+                        parts.push(format!("创建≈{kt}（Names 键最后写入，精确创建时间见安全日志 4720）"));
                     }
                     if !notes.is_empty() {
                         parts.insert(0, format!("⚠ {}", notes.join("；")));
@@ -503,10 +579,8 @@ impl Collector for AccountCollector {
                 enable_txt.into(),
                 grp_txt,
                 if last_logon.is_empty() { "—".into() } else { last_logon.clone() },
-                ps.map(|u| u.password_last_set.clone())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| "—".into()),
-                key_time.unwrap_or_else(|| "—".into()),
+                if pwd_last_set.is_empty() { "—".into() } else { pwd_last_set.clone() },
+                key_time.clone().unwrap_or_else(|| "—".into()),
                 profile_txt,
                 if notes.is_empty() {
                     String::new()
@@ -541,8 +615,8 @@ impl Collector for AccountCollector {
                     "RID",
                     "状态",
                     "所在组",
-                    "最后登录",
-                    "密码最后设置",
+                    "最后登录（SAM）",
+                    "密码最后设置（SAM）",
                     "键最后写入（≈创建/修改）",
                     "配置目录",
                     "备注",
@@ -579,9 +653,9 @@ mod tests {
     #[test]
     fn detects_hidden_and_clone() {
         let accts = vec![
-            AcctInfo { name: "Administrator".into(), rid: 500, key_ft: None },
-            AcctInfo { name: "hack$".into(), rid: 1010, key_ft: None },
-            AcctInfo { name: "helpdesk".into(), rid: 500, key_ft: None },
+            AcctInfo { name: "Administrator".into(), rid: 500, key_ft: None, f_last_logon: None, f_pwd_last_set: None },
+            AcctInfo { name: "hack$".into(), rid: 1010, key_ft: None, f_last_logon: None, f_pwd_last_set: None },
+            AcctInfo { name: "helpdesk".into(), rid: 500, key_ft: None, f_last_logon: None, f_pwd_last_set: None },
         ];
         assert!(account_notes("hack$", 1010, &accts).len() == 1);
         let n = account_notes("helpdesk", 500, &accts);
@@ -592,7 +666,7 @@ mod tests {
         assert_eq!(admin.len(), 1);
         assert!(admin[0].contains("共享同一 RID"));
         // 无克隆时 Administrator 干净
-        let clean = vec![AcctInfo { name: "Administrator".into(), rid: 500, key_ft: None }];
+        let clean = vec![AcctInfo { name: "Administrator".into(), rid: 500, key_ft: None, f_last_logon: None, f_pwd_last_set: None }];
         assert!(account_notes("Administrator", 500, &clean).is_empty());
     }
 
@@ -639,6 +713,39 @@ mod tests {
         let hack = accts.iter().find(|a| a.name == "hack$").unwrap();
         assert_eq!(hack.rid, 1010);
         assert_eq!(account_notes("hack$", 1010, &accts).len(), 1);
+    }
+
+    #[test]
+    fn f_value_parses_times_and_rid() {
+        let mut b = vec![0u8; 0x34];
+        let logon_ft: u64 = 134_345_473_332_450_000;
+        b[0x08..0x10].copy_from_slice(&logon_ft.to_le_bytes());
+        let pwd_ft: u64 = 133_000_000_000_000_000;
+        b[0x18..0x20].copy_from_slice(&pwd_ft.to_le_bytes());
+        b[0x30..0x34].copy_from_slice(&1001u32.to_le_bytes());
+        let (l, p) = parse_f_value(&b, 1001).unwrap();
+        assert_eq!(l, Some(logon_ft));
+        assert_eq!(p, Some(pwd_ft));
+    }
+
+    #[test]
+    fn f_value_rid_mismatch_rejected() {
+        // 布局自校验：F 内 RID 与键名不符 → 整体不采信（宁缺毋错）
+        let mut b = vec![0u8; 0x34];
+        b[0x30..0x34].copy_from_slice(&1001u32.to_le_bytes());
+        b[0x08..0x10].copy_from_slice(&134_345_473_332_450_000u64.to_le_bytes());
+        assert!(parse_f_value(&b, 2002).is_none());
+    }
+
+    #[test]
+    fn f_value_never_and_implausible() {
+        let mut b = vec![0u8; 0x34];
+        b[0x30..0x34].copy_from_slice(&501u32.to_le_bytes());
+        b[0x08..0x10].copy_from_slice(&0u64.to_le_bytes()); // 0=从未登录（保留为"从未"）
+        b[0x18..0x20].copy_from_slice(&5u64.to_le_bytes()); // 范围外垃圾（丢弃）
+        let (l, p) = parse_f_value(&b, 501).unwrap();
+        assert_eq!(l, Some(0));
+        assert_eq!(p, None);
     }
 
     #[test]
