@@ -193,15 +193,13 @@ fn runas(exe: &str, extra_arg: &str) -> bool {
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
     let op: Vec<u16> = "runas".encode_utf16().chain(std::iter::once(0)).collect();
     let file: Vec<u16> = exe.encode_utf16().chain(std::iter::once(0)).collect();
+    let args: Vec<u16> = extra_arg.encode_utf16().chain(std::iter::once(0)).collect();
     let rc = unsafe {
         ShellExecuteW(
             0,
             op.as_ptr(),
             file.as_ptr(),
-            {
-                let args: Vec<u16> = extra_arg.encode_utf16().chain(std::iter::once(0)).collect();
-                args.as_ptr()
-            },
+            args.as_ptr(),
             std::ptr::null(),
             SW_SHOWNORMAL,
         )

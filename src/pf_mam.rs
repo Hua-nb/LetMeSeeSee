@@ -6,8 +6,8 @@
 extern "system" {
     fn RtlGetCompressionWorkSpaceSize(
         compression_format: u16,
-        compress_buffer_work_space_size: *mut usize,
-        compress_fragment_work_space_size: *mut usize,
+        compress_buffer_work_space_size: *mut u32,
+        compress_fragment_work_space_size: *mut u32,
     ) -> u32;
     fn RtlDecompressBufferEx(
         compression_format_and_engine: u16,
@@ -33,8 +33,8 @@ pub fn decompress_mam(bytes: &[u8]) -> Option<Vec<u8>> {
     }
     let compressed = &bytes[8..];
     unsafe {
-        let mut ws_buf = 0usize;
-        let mut ws_frag = 0usize;
+        let mut ws_buf: u32 = 0;
+        let mut ws_frag: u32 = 0;
         let st = RtlGetCompressionWorkSpaceSize(
             COMPRESSION_FORMAT_XPRESS_HUFF,
             &mut ws_buf,
@@ -43,7 +43,7 @@ pub fn decompress_mam(bytes: &[u8]) -> Option<Vec<u8>> {
         if st != 0 {
             return None;
         }
-        let mut workspace = vec![0u8; ws_frag.max(1)];
+        let mut workspace = vec![0u8; (ws_frag as usize).max(1)];
         let mut out = vec![0u8; out_size];
         let mut final_size: u32 = 0;
         let st = RtlDecompressBufferEx(

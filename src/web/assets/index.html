@@ -62,10 +62,7 @@
           <input type="search" id="q" placeholder="快速过滤：描述 / 附加信息 / 模块…（Ctrl+Q）">
           <div class="actions">
             <button class="btn" id="btnHelp" type="button" title="当前模块的作用、字段含义、时间语义与解读方法">❓ 帮助</button>
-            <button class="btn" id="btnNative" type="button" style="display:none" title="打开该模块对应的 Windows 原生管理工具">🖥 打开系统工具</button>
-            <button class="btn" id="btnCsv">导出 CSV</button>
-            <button class="btn" id="btnJson">导出 JSON</button>
-            <button class="btn" id="btnBundle" title="完整证据包：时间线+全部模块原表+模块日志+规则命中+采集环境（出报告用）">导出证据包</button>
+            <button class="btn need-server" id="btnNative" type="button" style="display:none" title="打开该模块对应的 Windows 原生管理工具">🖥 打开系统工具</button>
             <button class="btn need-server" id="btnInteractive" title="把界面与全部扫描数据打包成一个 HTML——拷到任何电脑双击即离线交互分析（隔离网：现场导出、回自己机器看）">导出 HTML</button>
             <button class="btn need-server" id="btnRescanFull" title="重扫全部模块（并行采集，约 3-5 秒）">全量重扫</button>
             <button class="btn primary need-server" id="btnRescan" title="只重扫当前选中的模块分组，秒级完成（选中『全部模块』时等同全量）">重新扫描</button>

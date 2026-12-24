@@ -365,7 +365,6 @@ mod tests {
         );
     }
 
-    #[test]
     /// 真实捕获回归：短名槽为 UTF-16 形态的中文名条目（2026-10-16 实测，
     /// 旧版只按 ANSI 读导致整条无名丢弃——D:\CTF\dictionary字典\目录 链消失）
     #[test]
@@ -399,6 +398,7 @@ mod tests {
         assert_eq!(items[0].name.as_deref(), Some("新建文件夹 (3)"));
     }
 
+    #[test]
     fn embedded_0x74_requires_0x31_signature() {
         // 前缀不符时不得硬解
         let mut it = vec![0x74u8, 0x00, 0x1c, 0x00, b'C', b'F', b'S', b'F', 0x16, 0x00, 0x32];

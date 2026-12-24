@@ -566,7 +566,9 @@ impl Collector for AccountCollector {
                     if !notes.is_empty() {
                         parts.insert(0, format!("⚠ {}", notes.join("；")));
                     }
-                    parts.push(format!("{time_src}（≈创建/最后修改）"));
+                    if !time_src.is_empty() {
+                        parts.push(time_src.to_string());
+                    }
                     parts.join(" · ")
                 },
                 module: MODULE.into(),

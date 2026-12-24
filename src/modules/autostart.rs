@@ -10,19 +10,28 @@ pub const MODULE: &str = "自启动项";
 
 const RAW_COLS: &[&str] = &["位置", "名称", "数据", "来源类型", "最后写入时间"];
 
-/// Winlogon 默认值之外的条目即疑似劫持（纯函数便于测试）
+/// Winlogon 默认值之外的条目即疑似劫持（纯函数便于测试）。
+/// Windows 默认 Userinit 通常为 `C:\Windows\system32\userinit.exe,`（完整系统路径或仅文件名），
+/// Shell 通常为 `explorer.exe` 或 `C:\Windows\explorer.exe`。
 pub fn winlogon_abnormal(userinit: &str, shell: &str) -> Vec<&'static str> {
     let mut notes = Vec::new();
-    let bad = |val: &str, allowed: &str| -> bool {
+    let bad = |val: &str, allowed: &[&str]| -> bool {
         val.split(',')
-            .map(|t| t.trim().to_ascii_lowercase())
+            .map(|t| {
+                crate::encoding::expand_env_vars(t.trim().trim_matches('"'))
+                    .trim()
+                    .to_ascii_lowercase()
+            })
             .filter(|t| !t.is_empty())
-            .any(|t| t != allowed)
+            .any(|t| !allowed.iter().any(|a| t == *a))
     };
-    if bad(userinit, "userinit.exe") {
+    if bad(
+        userinit,
+        &["userinit.exe", r"c:\windows\system32\userinit.exe"],
+    ) {
         notes.push("Userinit 非默认值");
     }
-    if bad(shell, "explorer.exe") {
+    if bad(shell, &["explorer.exe", r"c:\windows\explorer.exe"]) {
         notes.push("Shell 非默认值");
     }
     notes
@@ -266,6 +275,12 @@ mod tests {
     fn winlogon_defaults_are_normal() {
         assert!(winlogon_abnormal("userinit.exe,", "explorer.exe").is_empty());
         assert!(winlogon_abnormal("userinit.exe", "explorer.exe").is_empty());
+        assert!(winlogon_abnormal(r"C:\Windows\system32\userinit.exe,", "explorer.exe").is_empty());
+        assert!(winlogon_abnormal(
+            r"C:\Windows\System32\userinit.exe,",
+            r"C:\Windows\explorer.exe"
+        )
+        .is_empty());
     }
 
     #[test]

@@ -116,6 +116,9 @@ pub fn render_value(v: &RegValue) -> (String, String, bool) {
                     cur.push(u);
                 }
             }
+            if !cur.is_empty() {
+                lines.push(String::from_utf16_lossy(&cur));
+            }
             let (data, truncated) = if lines.len() > 200 {
                 (lines[..200].join("\\n") + " …（截断）", true)
             } else {

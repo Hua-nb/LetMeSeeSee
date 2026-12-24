@@ -72,6 +72,7 @@ pub fn decode_reg_string(b: &[u8], ty: winreg::enums::RegType) -> String {
     use winreg::enums::RegType;
     match ty {
         RegType::REG_SZ | RegType::REG_EXPAND_SZ => utf16(b),
+        RegType::REG_MULTI_SZ => utf16_multi(b),
         RegType::REG_DWORD if b.len() >= 4 => {
             u32::from_le_bytes(b[..4].try_into().unwrap()).to_string()
         }
@@ -86,6 +87,26 @@ fn utf16(b: &[u8]) -> String {
         .map(|c| u16::from_le_bytes([c[0], c[1]]))
         .collect();
     String::from_utf16_lossy(&units)
+}
+
+fn utf16_multi(b: &[u8]) -> String {
+    let mut out = Vec::new();
+    let mut cur = Vec::new();
+    for c in b.chunks_exact(2) {
+        let u = u16::from_le_bytes([c[0], c[1]]);
+        if u == 0 {
+            if !cur.is_empty() {
+                out.push(String::from_utf16_lossy(&cur));
+                cur.clear();
+            }
+        } else {
+            cur.push(u);
+        }
+    }
+    if !cur.is_empty() {
+        out.push(String::from_utf16_lossy(&cur));
+    }
+    out.join("\n")
 }
 
 #[cfg(test)]
@@ -122,6 +143,20 @@ mod tests {
     fn reg_dword_to_string() {
         use winreg::enums::RegType;
         assert_eq!(decode_reg_string(&1u32.to_le_bytes(), RegType::REG_DWORD), "1");
+    }
+
+    #[test]
+    fn reg_multi_sz_utf16_decodes() {
+        use winreg::enums::RegType;
+        let mut b = Vec::new();
+        for s in ["kerberos", "msv1_0"] {
+            for u in s.encode_utf16() {
+                b.extend_from_slice(&u.to_le_bytes());
+            }
+            b.extend_from_slice(&[0, 0]);
+        }
+        b.extend_from_slice(&[0, 0]);
+        assert_eq!(decode_reg_string(&b, RegType::REG_MULTI_SZ), "kerberos\nmsv1_0");
     }
 
     #[test]

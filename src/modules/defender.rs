@@ -252,7 +252,12 @@ impl Collector for DefenderCollector {
                                 let e = agg
                                     .entry((threat, path))
                                     .or_insert((ev.time.clone(), ev.time.clone(), 0, String::new(), String::new()));
-                                e.1 = ev.time.clone();
+                                if ev.time < e.0 {
+                                    e.0 = ev.time.clone();
+                                }
+                                if ev.time > e.1 {
+                                    e.1 = ev.time.clone();
+                                }
                                 e.2 += 1;
                                 if ev.kind == "Defender 处置" {
                                     e.3 = "已处置".into();
@@ -276,7 +281,12 @@ impl Collector for DefenderCollector {
                                 let e = cfg_agg
                                     .entry(new_val)
                                     .or_insert((ev.time.clone(), ev.time.clone(), 0));
-                                e.1 = ev.time.clone();
+                                if ev.time < e.0 {
+                                    e.0 = ev.time.clone();
+                                }
+                                if ev.time > e.1 {
+                                    e.1 = ev.time.clone();
+                                }
                                 e.2 += 1;
                             } else {
                                 events.push(ev.clone());

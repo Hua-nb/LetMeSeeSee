@@ -52,10 +52,15 @@ pub fn file_version_info(path: &str) -> Option<String> {
             && !val_ptr.is_null()
             && val_len > 1
         {
-            // 长度钳制：取证工具会读取不可信样本的版本资源，API 返回的 val_len
-            // 不可尽信，最多读到 buf 末尾，防止越界构造 slice
-            let buf_end = (buf.as_ptr() as usize) + buf.len();
-            let max_units = buf_end.saturating_sub(val_ptr as usize) / 2;
+            // 长度与指针范围钳制：取证工具会读取不可信样本的版本资源，API 返回的
+            // val_ptr/val_len 不可尽信，须确认指针落入 buf 区间且 2 字节对齐
+            let buf_start = buf.as_ptr() as usize;
+            let buf_end = buf_start + buf.len();
+            let vp = val_ptr as usize;
+            if vp < buf_start || vp >= buf_end || vp % std::mem::align_of::<u16>() != 0 {
+                continue;
+            }
+            let max_units = buf_end.saturating_sub(vp) / 2;
             let units = (val_len as usize - 1).min(max_units);
             let s = String::from_utf16_lossy(std::slice::from_raw_parts(val_ptr, units));
             let s = s.trim();

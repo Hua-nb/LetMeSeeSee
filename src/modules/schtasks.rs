@@ -38,10 +38,17 @@ pub fn extract_all(xml: &str, tag: &str) -> Vec<String> {
     let mut pos = 0;
     while let Some(i) = xml[pos..].find(&open) {
         let start_all = pos + i;
+        // 校验标签名边界（防止 <Date 误匹配 <DateTime>）
+        let after_open = start_all + open.len();
+        let next_ch = xml[after_open..].chars().next();
+        if !matches!(next_ch, Some('>' | '/' | ' ' | '\t' | '\r' | '\n')) {
+            pos = after_open;
+            continue;
+        }
         // 跳过属性到 '>'
         let Some(gt) = xml[start_all..].find('>') else { break };
         let content_start = start_all + gt + 1;
-        if xml[start_all..content_start].ends_with('/') {
+        if xml[start_all..content_start].ends_with("/>") {
             // 自闭合 <tag/>
             pos = content_start;
             continue;
@@ -156,9 +163,17 @@ impl Collector for SchTasksCollector {
             let users = extract_all(&xml, "UserId");
             let triggers = detect_triggers(&xml);
 
-            // Date 无时区后缀，任务 schema 规定为 UTC：补 Z 转本地
+            // Date 通常无时区后缀（按 UTC 补 Z 转本地）；若已含 Z 或 +/- 偏移则直接解析
             let (time, time_src) = match dates.first().map(|d| {
-                crate::timeutil::evtx_time_to_local(&format!("{d}Z"))
+                let has_tz = d.ends_with('Z')
+                    || d.ends_with('z')
+                    || d.split_once('T')
+                        .is_some_and(|(_, t)| t.contains('+') || t.contains('-'));
+                if has_tz {
+                    crate::timeutil::evtx_time_to_local(d)
+                } else {
+                    crate::timeutil::evtx_time_to_local(&format!("{d}Z"))
+                }
             }) {
                 Some(Some(t)) => (t, "任务注册时间"),
                 _ => match fmt_mtime(f) {
@@ -291,9 +306,9 @@ mod tests {
 
     #[test]
     fn skips_self_closing_tags() {
-        let xml = r#"<X><Date version="1">2026-01-02T03:04:05.1</Date><Y/></X>"#;
-        assert_eq!(extract_all(xml, "Date").len(), 1);
-        assert_eq!(extract_all(xml, "Y").len(), 0);
+        let xml = r#"<X><DateTime>9999</DateTime><Date version="1">2026-01-02T03:04:05.1</Date><Y/><Y>ok</Y></X>"#;
+        assert_eq!(extract_all(xml, "Date"), vec!["2026-01-02T03:04:05.1".to_string()]);
+        assert_eq!(extract_all(xml, "Y"), vec!["ok".to_string()]);
     }
 
     #[test]

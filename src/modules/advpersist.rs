@@ -21,11 +21,11 @@ pub const DEFAULT_SECURITY_PACKAGES: &[&str] = &[
 /// AuthenticationPackages 默认只有 msv1_0
 pub const DEFAULT_AUTH_PACKAGES: &[&str] = &["msv1_0"];
 
-/// LSA 包列表相对默认集合多出的条目（逗号/空格分隔；大小写不敏感）
+/// LSA 包列表相对默认集合多出的条目（支持 REG_MULTI_SZ 换行/NUL 及逗号/空格分隔；忽略默认空引号 `""`）
 pub fn extra_lsa_packages(value: &str, defaults: &[&str]) -> Vec<String> {
     value
-        .split([',', ' '])
-        .map(|s| s.trim())
+        .split([',', ' ', '\n', '\r', '\0'])
+        .map(|s| s.trim().trim_matches('"').trim())
         .filter(|s| !s.is_empty())
         .filter(|s| !defaults.iter().any(|d| d.eq_ignore_ascii_case(s)))
         .map(|s| s.to_string())
@@ -152,11 +152,11 @@ impl Collector for AdvPersistCollector {
             }
         }
 
-        // ---- LSA 包注入 ----
+        // ---- LSA 包注入（Windows 注册表实际值名含空格：Security Packages / Authentication Packages）----
         let lsa = r"SYSTEM\CurrentControlSet\Control\Lsa";
         for (value, defaults, label) in [
-            ("SecurityPackages", DEFAULT_SECURITY_PACKAGES, "LSA SecurityPackages"),
-            ("AuthenticationPackages", DEFAULT_AUTH_PACKAGES, "LSA AuthenticationPackages"),
+            ("Security Packages", DEFAULT_SECURITY_PACKAGES, "LSA Security Packages"),
+            ("Authentication Packages", DEFAULT_AUTH_PACKAGES, "LSA Authentication Packages"),
         ] {
             if let Ok(v) = read_string_value(HKEY::local_machine(), lsa, value) {
                 let extra = extra_lsa_packages(&v, defaults);
@@ -265,6 +265,15 @@ mod tests {
             Vec::<String>::new()
         );
         assert_eq!(extra_lsa_packages("", DEFAULT_SECURITY_PACKAGES), Vec::<String>::new());
+        // REG_MULTI_SZ 换行分隔与 Windows 默认 Security Packages 中的字面量 `""`
+        assert_eq!(
+            extra_lsa_packages("\"\"\nkerberos\nmsv1_0", DEFAULT_SECURITY_PACKAGES),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            extra_lsa_packages("\"\"\nmsv1_0\nmimilib", DEFAULT_SECURITY_PACKAGES),
+            vec!["mimilib".to_string()]
+        );
     }
 
     #[test]

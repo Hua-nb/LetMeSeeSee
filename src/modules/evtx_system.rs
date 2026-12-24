@@ -251,7 +251,7 @@ pub fn map_event(record: &Value) -> Option<ActivityEvent> {
                 time,
                 "应用崩溃",
                 format!("崩溃：{app}"),
-                format!("Application 1000 · 异常 {code} · {module_file}"),
+                format!("Application {id} · 异常 {code} · {module_file}"),
                 MODULE,
             ));
         }
@@ -363,50 +363,58 @@ pub fn map_event(record: &Value) -> Option<ActivityEvent> {
             _ => None,
         };
     }
+    // 以下为 System 通道专有事件 ID：存在 Provider 时按提供者精确过滤，
+    // 防止 Application 等其他通道中同编号事件（如 ESENT/Perflib 104）被误判为"System 104 日志清空"
+    let prov_ok = |expected: &[&str]| {
+        provider.is_empty()
+            || expected
+                .iter()
+                .any(|e| provider.eq_ignore_ascii_case(e) || provider.contains(e))
+    };
     let ev = match id {
-        42 => ActivityEvent::plain(
+        42 if prov_ok(&["Kernel-Power"]) => ActivityEvent::plain(
             time,
             "进入睡眠",
             "系统进入睡眠（Suspend）".into(),
             "System 42 (Kernel-Power)".into(),
             MODULE,
         ),
-        107 => ActivityEvent::plain(
+        107 if prov_ok(&["Kernel-Power", "Power-Troubleshooter"]) => ActivityEvent::plain(
             time,
             "从睡眠唤醒",
             "系统从睡眠中恢复".into(),
             "System 107 (Kernel-Power)".into(),
             MODULE,
         ),
-        6005 => ActivityEvent::plain(
+        6005 if prov_ok(&["EventLog"]) => ActivityEvent::plain(
             time,
             "系统启动",
             "事件日志服务已启动（开机）".into(),
             "System 6005".into(),
             MODULE,
         ),
-        6006 => ActivityEvent::plain(
+        6006 if prov_ok(&["EventLog"]) => ActivityEvent::plain(
             time,
             "系统关机",
             "正常关机".into(),
             "System 6006".into(),
             MODULE,
         ),
-        6008 => ActivityEvent::plain(
+        6008 if prov_ok(&["EventLog"]) => ActivityEvent::plain(
             time,
             "异常关机",
             "上次关机是意外的（断电/崩溃/强关）".into(),
             "System 6008".into(),
             MODULE,
         ),
-        104 => ActivityEvent::plain(
+        104 if prov_ok(&["Microsoft-Windows-Eventlog", "Eventlog"]) => ActivityEvent::plain(
             time,
             "日志清空",
             "System 事件日志被清除".into(),
             "System 104".into(),
             MODULE,
         ),
-        7045 => {
+        7045 if prov_ok(&["Service Control Manager"]) => {
             let name = data_get(&data, "ServiceName")
                 .or_else(|| data_get(&data, "param1"))
                 .unwrap_or("<未知>");
@@ -548,6 +556,9 @@ mod tests {
         let e = map_event(&rec(104, json!({}))).unwrap();
         assert_eq!(e.kind, "日志清空");
         assert!(e.desc.contains("System"));
+        // 非 Eventlog 提供者（如 Application 通道中的 ESENT/Perflib）的 104 不得误报日志清空
+        let other = rec_with_provider(104, "ESENT", json!({}));
+        assert!(map_event(&other).is_none());
     }
 
     #[test]

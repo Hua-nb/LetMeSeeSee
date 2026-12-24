@@ -1,5 +1,5 @@
 use crate::model::{ActivityEvent, Collector, ModuleResult, ModuleStatus, Sev};
-use crate::regutil::{key_last_write, read_value, subkeys, HKEY};
+use crate::regutil::{key_last_write, subkeys, HKEY};
 use std::time::Instant;
 
 pub const MODULE: &str = "软件安装";

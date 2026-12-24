@@ -104,8 +104,21 @@ pub fn collect_amcache_events(hive: &Hive, hive_bytes: &[u8]) -> Vec<ActivityEve
 /// 机器上管理员也返回 false，曾在主程序造成提权误判，已废弃）
 
 
-/// 取得 Amcache.hve 字节：直读 → （已提权时）esentutl /y /vss 拷贝；logs 记录降级过程
+/// 取得 Amcache.hve 字节：LMSS_AMCACHE_HVE 环境变量覆盖 → 默认路径直读；logs 记录降级过程
 fn acquire(logs: &mut Vec<String>) -> Option<Vec<u8>> {
+    if let Ok(custom) = std::env::var("LMSS_AMCACHE_HVE") {
+        if !custom.trim().is_empty() {
+            match std::fs::read(&custom) {
+                Ok(b) => {
+                    logs.push(format!("读取自定义 Amcache 副本成功：{custom}"));
+                    return Some(b);
+                }
+                Err(e) => {
+                    logs.push(format!("读取 LMSS_AMCACHE_HVE ({custom}) 失败：{e}，回退默认路径"));
+                }
+            }
+        }
+    }
     if let Ok(b) = std::fs::read(DEFAULT_PATH) {
         logs.push("直接读取 Amcache.hve 成功".into());
         return Some(b);

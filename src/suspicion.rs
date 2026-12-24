@@ -126,8 +126,11 @@ pub fn is_public_ip(ip: &str) -> bool {
 /// 服务器场景的异常时段由"凌晨 + 公网源"（R-024）组合补强
 pub fn is_off_hours(time: &str) -> bool {
     use chrono::Timelike;
-    // "YYYY-MM-DD HH:MM:SS.mmm"
-    let Ok(dt) = chrono::NaiveDateTime::parse_from_str(&time[..16.min(time.len())], "%Y-%m-%d %H:%M") else {
+    // "YYYY-MM-DD HH:MM:SS.mmm"（使用 .get(..16) 避免中文 "（无时间戳）" 在非字符边界切片 panic）
+    let Some(head) = time.get(..16) else {
+        return false;
+    };
+    let Ok(dt) = chrono::NaiveDateTime::parse_from_str(head, "%Y-%m-%d %H:%M") else {
         return false;
     };
     dt.hour() < 6
@@ -191,7 +194,7 @@ const RULES: &[(&str, Sev, &str, &str)] = &[
     ("R-030", Sev::Red, "暴力破解后登录成功", "同源同账户 ≥5 次登录失败后 10 分钟内出现登录成功——口令疑似被攻破"),
 ];
 
-fn rule_name(rid: &str) -> &'static str {
+pub fn rule_name(rid: &str) -> &'static str {
     RULES.iter().find(|r| r.0 == rid).map(|r| r.2).unwrap_or("")
 }
 
@@ -288,10 +291,13 @@ pub fn apply_rules(events: &mut [ActivityEvent]) -> Vec<RuleInfo> {
             tags.push((Sev::Red, "R-029"));
         }
         for (sev, rid) in tags {
-            ev.tags.push(Tag {
-                sev,
-                text: format!("{rid} {}", rule_name(rid)),
-            });
+            // 幂等去重：分组重扫保留的缓存事件已带过规则标签，不重复追加也不翻倍命中计数
+            if !ev.tags.iter().any(|t| t.text.starts_with(rid)) {
+                ev.tags.push(Tag {
+                    sev,
+                    text: format!("{rid} {}", rule_name(rid)),
+                });
+            }
         }
         if !ev.tags.is_empty() {
             ev.sev = ev.tags.iter().map(|t| t.sev).max().unwrap();
@@ -518,6 +524,19 @@ mod tests {
         apply_rules(&mut es);
         assert!(es[0].tags.iter().any(|t| t.text.contains("R-017")));
         assert_eq!(es[0].sev, Sev::Yellow);
+    }
+
+    #[test]
+    fn apply_rules_is_idempotent_and_off_hours_safe_on_utf8() {
+        assert!(!is_off_hours("（无时间戳）"));
+        let mut es = vec![ev("程序运行（逐次）", r"C:\Users\Public\payload.exe", "")];
+        let r1 = apply_rules(&mut es);
+        let r2 = apply_rules(&mut es);
+        assert_eq!(es[0].tags.len(), 1);
+        let h1 = r1.iter().find(|r| r.id == "R-006").unwrap().hits;
+        let h2 = r2.iter().find(|r| r.id == "R-006").unwrap().hits;
+        assert_eq!(h1, 1);
+        assert_eq!(h2, 1);
     }
 
     #[test]

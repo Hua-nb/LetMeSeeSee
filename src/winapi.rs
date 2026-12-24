@@ -34,7 +34,7 @@ unsafe fn snapshot_processes() -> Result<Vec<ProcInfo>, String> {
     };
 
     let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-    if snap == 0 {
+    if snap == -1 || snap == 0 {
         return Err("CreateToolhelp32Snapshot 失败".into());
     }
 
@@ -62,36 +62,22 @@ unsafe fn snapshot_processes() -> Result<Vec<ProcInfo>, String> {
 }
 
 /// 打开目标进程，读完整路径 + 命令行 + 创建时间。
-/// 两级策略：LIMITED（覆盖面广）读路径/时间 → FULL（覆盖面窄）追加命令行。
-/// 非提权：LIMITED 能打开用户进程（路径/时间可用），FULL 只能打开自身
-/// → 命令行仅在可打开时读到（提权后全覆盖）。
+/// ProcessCommandLineInformation (60) 仅需 PROCESS_QUERY_LIMITED_INFORMATION (0x1000)，
+/// 且内核会把 UNICODE_STRING 与字符串本体直接写入调用方缓冲区，无需 PROCESS_VM_READ / ReadProcessMemory。
 unsafe fn get_process_detail(pid: u32) -> (String, String, String) {
-    use windows_sys::Win32::System::Threading::{
-        OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_VM_READ,
-    };
+    use windows_sys::Win32::System::Threading::OpenProcess;
 
-    // 第一级：LIMITED 权限——读路径和创建时间（覆盖面最广）
-    let h_lim = OpenProcess(0x1000, 0, pid); // PROCESS_QUERY_LIMITED_INFORMATION
-    let (path, created) = if h_lim != 0 {
+    // PROCESS_QUERY_LIMITED_INFORMATION (0x1000)：可同时查路径、创建时间与命令行
+    let h_lim = OpenProcess(0x1000, 0, pid);
+    if h_lim != 0 {
         let p = query_full_path(h_lim);
         let c = query_creation_time(h_lim);
+        let cmd = read_command_line_via_nt(h_lim);
         windows_sys::Win32::Foundation::CloseHandle(h_lim);
-        (p, c)
+        (p, cmd, c)
     } else {
-        (String::new(), String::new())
-    };
-
-    // 第二级：FULL 权限 + VM_READ——读命令行（需要 NtQueryInformationProcess）
-    let h_full = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, 0, pid);
-    let cmd = if h_full != 0 {
-        let c = read_command_line_via_nt(h_full);
-        windows_sys::Win32::Foundation::CloseHandle(h_full);
-        c
-    } else {
-        String::new()
-    };
-
-    (path, cmd, created)
+        (String::new(), String::new(), String::new())
+    }
 }
 
 /// QueryFullProcessImageNameW 获取完整可执行文件路径
@@ -107,47 +93,64 @@ unsafe fn query_full_path(h: isize) -> String {
 }
 
 /// NtQueryInformationProcess(ProcessCommandLineInformation) 读命令行。
-/// 返回 UNICODE_STRING{Length, MaxLength, pad, Buffer}，Buffer 指向目标进程
-/// 自身地址空间——再用 ReadProcessMemory 读出字符串内容。
-/// 比 PEB 链路更可靠（不受 PEB 布局版本差异影响）。
+/// 内核在当前调用方的 buf 中写入 UNICODE_STRING{Length, MaxLength, pad, Buffer}
+/// 及紧随其后的 UTF-16 字符串，Buffer 指向的就是 buf 内部地址（而非目标进程地址空间）。
 unsafe fn read_command_line_via_nt(h: isize) -> String {
-    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC000_0004u32 as i32;
+    const STATUS_BUFFER_TOO_SMALL: i32 = 0xC000_0023u32 as i32;
+    const STATUS_BUFFER_OVERFLOW: i32 = 0x8000_0005u32 as i32;
 
-    let mut buf = vec![0u8; 8192];
+    let mut buf = vec![0u8; 4096];
     let mut ret_len: u32 = 0;
-    let status = NtQueryInformationProcess(
+    let mut status = NtQueryInformationProcess(
         h,
         PROCESS_COMMAND_LINE_INFORMATION,
         buf.as_mut_ptr() as *mut core::ffi::c_void,
         buf.len() as u32,
         &mut ret_len,
     );
-    if status != 0 || ret_len < 16 {
-        return String::new();
-    }
-
-    // UNICODE_STRING 布局：+0 Length(u16) +2 MaxLength(u16) +4 pad(u32) +8 Buffer(u64)
-    let length = u16::from_le_bytes([buf[0], buf[1]]) as usize;
-    let buf_addr = u64::from_le_bytes([
-        buf[8], buf[9], buf[10], buf[11], buf[12], buf[13], buf[14], buf[15],
-    ]);
-    if length == 0 || buf_addr == 0 || length > 32768 || length % 2 != 0 {
-        return String::new();
-    }
-
-    let n = (length / 2).min(16384);
-    let mut wbuf = vec![0u16; n];
-    if ReadProcessMemory(
-        h,
-        buf_addr as *const core::ffi::c_void,
-        wbuf.as_mut_ptr() as *mut core::ffi::c_void,
-        length,
-        std::ptr::null_mut(),
-    ) == 0
+    if (status == STATUS_INFO_LENGTH_MISMATCH
+        || status == STATUS_BUFFER_TOO_SMALL
+        || status == STATUS_BUFFER_OVERFLOW)
+        && ret_len as usize > buf.len()
+        && ret_len <= 131_072
     {
+        buf.resize(ret_len as usize, 0);
+        status = NtQueryInformationProcess(
+            h,
+            PROCESS_COMMAND_LINE_INFORMATION,
+            buf.as_mut_ptr() as *mut core::ffi::c_void,
+            buf.len() as u32,
+            &mut ret_len,
+        );
+    }
+    if status != 0 || (ret_len as usize) < 16 {
         return String::new();
     }
 
+    // UNICODE_STRING (x64): +0 Length(u16) +2 MaxLength(u16) +4 pad(u32) +8 Buffer(usize)
+    let length = u16::from_le_bytes([buf[0], buf[1]]) as usize;
+    let buf_addr = usize::from_le_bytes(buf[8..16].try_into().unwrap());
+    if length == 0 || buf_addr == 0 || length % 2 != 0 {
+        return String::new();
+    }
+
+    let base = buf.as_ptr() as usize;
+    let end = base + buf.len();
+    if buf_addr < base || buf_addr >= end {
+        return String::new();
+    }
+    let off = buf_addr - base;
+    let avail = buf.len().saturating_sub(off);
+    let byte_len = length.min(avail) & !1;
+    if byte_len == 0 {
+        return String::new();
+    }
+
+    let wbuf: Vec<u16> = buf[off..off + byte_len]
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .collect();
     String::from_utf16_lossy(&wbuf)
 }
 
@@ -232,9 +235,12 @@ mod tests {
             "有路径的进程比例过低：{with_path}/{}",
             procs.len()
         );
-        // 非提权 cargo test 只能读自身用户的进程（命令行只有自身 1 个）
-        // 提权后全覆盖。>0 保证至少自身进程命令行读到了
-        assert!(with_cmd >= 1, "至少自身进程应有命令行：{with_cmd}");
+        // 修复 ProcessCommandLineInformation 读取本地缓冲区后，同一用户下所有可打开的
+        // 进程都应能读到命令行，而不仅仅只有当前自身进程
+        let cur = std::process::id();
+        let other_with_cmd = procs.iter().filter(|p| p.pid != cur && !p.cmd.is_empty()).count();
+        assert!(with_cmd >= 2 && other_with_cmd >= 1, "应读到其他进程的命令行：total={with_cmd}, other={other_with_cmd}");
+        assert_eq!(std::mem::size_of::<VarAbi>(), 24, "x64 VARIANT 必须为 24 字节");
     }
 
     #[test]
@@ -259,66 +265,78 @@ pub fn enumerate_connections() -> Result<Vec<ConnInfo>, String> {
 
 fn tcp_table() -> Result<Vec<ConnInfo>, String> {
     unsafe {
-        use windows_sys::Win32::NetworkManagement::IpHelper::GetExtendedTcpTable;
+        use windows_sys::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
+        use windows_sys::Win32::NetworkManagement::IpHelper::{
+            GetExtendedTcpTable, TCP_TABLE_OWNER_PID_ALL,
+        };
         use windows_sys::Win32::Networking::WinSock::AF_INET;
 
-        // TCP_TABLE_OWNER_MODULE_ALL = 5
-        const TABLE_CLASS: i32 = 5;
         let mut size: u32 = 0;
-        // 第一次调用获取所需大小
-        GetExtendedTcpTable(
-            std::ptr::null_mut(),
-            &mut size,
-            0, // TCP_TABLE_OWNER_MODULE_ALL
-            AF_INET as u32,
-            TABLE_CLASS,
-            0,
-        );
-        if size == 0 {
-            return Ok(Vec::new());
-        }
-        let mut buf = vec![0u8; size as usize];
-        let ret = GetExtendedTcpTable(
-            buf.as_mut_ptr() as *mut core::ffi::c_void,
-            &mut size,
-            0,
-            AF_INET as u32,
-            TABLE_CLASS,
-            0,
-        );
-        if ret != 0 {
+        let mut buf: Vec<u8> = Vec::new();
+        let mut ok = false;
+        for _ in 0..4 {
+            let ret = GetExtendedTcpTable(
+                if buf.is_empty() {
+                    std::ptr::null_mut()
+                } else {
+                    buf.as_mut_ptr() as *mut core::ffi::c_void
+                },
+                &mut size,
+                0,
+                AF_INET as u32,
+                TCP_TABLE_OWNER_PID_ALL,
+                0,
+            );
+            if ret == 0 && !buf.is_empty() {
+                ok = true;
+                break;
+            }
+            if ret == ERROR_INSUFFICIENT_BUFFER || buf.is_empty() {
+                if size == 0 {
+                    return Ok(Vec::new());
+                }
+                // 预留少量余量，降低两次调用间新建连接触发重试的概率
+                buf.resize(size as usize + 24 * 16, 0);
+                size = buf.len() as u32;
+                continue;
+            }
             return Err(format!("GetExtendedTcpTable 失败：{ret}"));
         }
+        if !ok {
+            return Err("GetExtendedTcpTable 缓冲区重试耗尽".into());
+        }
+        if buf.len() < 4 {
+            return Ok(Vec::new());
+        }
 
-        // MIB_TCPTABLE_OWNER_MODULE 布局：
+        // MIB_TCPTABLE_OWNER_PID 布局（全部为 u32，无 8 字节对齐填充）：
         //   +0  dwNumEntries (u32)
-        //   +4  table[] — MIB_TCPROW_OWNER_MODULE:
+        //   +4  table[] — MIB_TCPROW_OWNER_PID（每行 24 字节）:
         //     +0  dwState (u32)
-        //     +4  dwLocalAddr (u32, 网络字节序)
-        //     +8  dwLocalPort (u32, 网络字节序高 16 位有效)
-        //     +12 dwRemoteAddr (u32)
-        //     +16 dwRemotePort (u32)
+        //     +4  dwLocalAddr (4 字节网络字节序，内存顺序即 a.b.c.d)
+        //     +8  dwLocalPort (u32，低 16 位为网络字节序端口号)
+        //     +12 dwRemoteAddr (4 字节网络字节序)
+        //     +16 dwRemotePort (u32，低 16 位为网络字节序端口号)
         //     +20 dwOwningPid (u32)
-        //     +24 liCreateTimestamp (i64)
-        //     +32 OwningModuleInfo[16] (u64 × 16)
-        //   行大小 = 32 + 128 = 160 字节
 
         let num = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
-        let row_size = 160usize;
+        let row_size = 24usize;
         let mut out = Vec::with_capacity(num);
 
         for i in 0..num {
             let off = 4 + i * row_size;
             if off + row_size > buf.len() { break; }
             let state = u32::from_le_bytes(buf[off..off+4].try_into().unwrap());
-            let local_addr = u32::from_le_bytes(buf[off+4..off+8].try_into().unwrap());
+            let local_ip: [u8; 4] = buf[off+4..off+8].try_into().unwrap();
             let local_port_raw = u32::from_le_bytes(buf[off+8..off+12].try_into().unwrap());
-            let remote_addr = u32::from_le_bytes(buf[off+12..off+16].try_into().unwrap());
+            let remote_ip: [u8; 4] = buf[off+12..off+16].try_into().unwrap();
             let remote_port_raw = u32::from_le_bytes(buf[off+16..off+20].try_into().unwrap());
             let pid = u32::from_le_bytes(buf[off+20..off+24].try_into().unwrap());
 
-            let local = format!("{}:{}", ipv4_to_string(local_addr), port_from_raw(local_port_raw));
-            let remote = format!("{}:{}", ipv4_to_string(remote_addr), port_from_raw(remote_port_raw));
+            let local = format!("{}:{}", ipv4_from_bytes(local_ip), port_from_raw(local_port_raw));
+            // LISTEN 状态的 dwRemotePort 在 Windows 中未定义，与 netstat 一致按 0 处理
+            let remote_port = if state == 2 { 0 } else { port_from_raw(remote_port_raw) };
+            let remote = format!("{}:{}", ipv4_from_bytes(remote_ip), remote_port);
             let state_str = tcp_state_name(state);
 
             out.push(ConnInfo {
@@ -335,57 +353,68 @@ fn tcp_table() -> Result<Vec<ConnInfo>, String> {
 
 fn udp_table() -> Result<Vec<ConnInfo>, String> {
     unsafe {
-        use windows_sys::Win32::NetworkManagement::IpHelper::GetExtendedUdpTable;
+        use windows_sys::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
+        use windows_sys::Win32::NetworkManagement::IpHelper::{
+            GetExtendedUdpTable, UDP_TABLE_OWNER_PID,
+        };
         use windows_sys::Win32::Networking::WinSock::AF_INET;
 
-        const TABLE_CLASS: i32 = 2; // UDP_TABLE_OWNER_MODULE
         let mut size: u32 = 0;
-        GetExtendedUdpTable(
-            std::ptr::null_mut(),
-            &mut size,
-            0,
-            AF_INET as u32,
-            TABLE_CLASS,
-            0,
-        );
-        if size == 0 {
-            return Ok(Vec::new());
-        }
-        let mut buf = vec![0u8; size as usize];
-        let ret = GetExtendedUdpTable(
-            buf.as_mut_ptr() as *mut core::ffi::c_void,
-            &mut size,
-            0,
-            AF_INET as u32,
-            TABLE_CLASS,
-            0,
-        );
-        if ret != 0 {
+        let mut buf: Vec<u8> = Vec::new();
+        let mut ok = false;
+        for _ in 0..4 {
+            let ret = GetExtendedUdpTable(
+                if buf.is_empty() {
+                    std::ptr::null_mut()
+                } else {
+                    buf.as_mut_ptr() as *mut core::ffi::c_void
+                },
+                &mut size,
+                0,
+                AF_INET as u32,
+                UDP_TABLE_OWNER_PID,
+                0,
+            );
+            if ret == 0 && !buf.is_empty() {
+                ok = true;
+                break;
+            }
+            if ret == ERROR_INSUFFICIENT_BUFFER || buf.is_empty() {
+                if size == 0 {
+                    return Ok(Vec::new());
+                }
+                buf.resize(size as usize + 12 * 16, 0);
+                size = buf.len() as u32;
+                continue;
+            }
             return Err(format!("GetExtendedUdpTable 失败：{ret}"));
         }
+        if !ok {
+            return Err("GetExtendedUdpTable 缓冲区重试耗尽".into());
+        }
+        if buf.len() < 4 {
+            return Ok(Vec::new());
+        }
 
-        // MIB_UDPTABLE_OWNER_MODULE:
+        // MIB_UDPTABLE_OWNER_PID 布局（全部为 u32，无 8 字节对齐填充）：
         //   +0 dwNumEntries (u32)
-        //   +4 table[] — MIB_UDPROW_OWNER_MODULE:
-        //     +0  dwLocalAddr (u32)
-        //     +4  dwLocalPort (u32)
-        //     +8  dwOwningPid (u32)
-        //     +12 liCreateTimestamp (i64)
-        //     +20 OwningModuleInfo[16] (u64 × 16)
-        //   行大小 = 24 + 128 = 152 字节
+        //   +4 table[] — MIB_UDPROW_OWNER_PID（每行 12 字节）:
+        //     +0 dwLocalAddr (4 字节网络字节序，内存顺序即 a.b.c.d)
+        //     +4 dwLocalPort (u32，低 16 位为网络字节序端口号)
+        //     +8 dwOwningPid (u32)
 
         let num = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
-        let row_size = 152usize;
+        let row_size = 12usize;
         let mut out = Vec::with_capacity(num);
 
         for i in 0..num {
             let off = 4 + i * row_size;
             if off + row_size > buf.len() { break; }
-            let local_addr = u32::from_le_bytes(buf[off..off+4].try_into().unwrap());
+            let local_ip: [u8; 4] = buf[off..off+4].try_into().unwrap();
             let local_port_raw = u32::from_le_bytes(buf[off+4..off+8].try_into().unwrap());
             let pid = u32::from_le_bytes(buf[off+8..off+12].try_into().unwrap());
 
-            let local = format!("{}:{}", ipv4_to_string(local_addr), port_from_raw(local_port_raw));
+            let local = format!("{}:{}", ipv4_from_bytes(local_ip), port_from_raw(local_port_raw));
             out.push(ConnInfo {
                 proto: "UDP".into(),
                 local,
@@ -398,13 +427,12 @@ fn udp_table() -> Result<Vec<ConnInfo>, String> {
     }
 }
 
-/// 网络字节序 u32 → "a.b.c.d"
-fn ipv4_to_string(addr: u32) -> String {
-    // 网络字节序（大端）：高位字节在前
-    format!("{}.{}.{}.{}", (addr >> 24) & 0xff, (addr >> 16) & 0xff, (addr >> 8) & 0xff, addr & 0xff)
+/// 网络字节序 4 字节（内存顺序即 a, b, c, d）→ "a.b.c.d"
+fn ipv4_from_bytes(b: [u8; 4]) -> String {
+    format!("{}.{}.{}.{}", b[0], b[1], b[2], b[3])
 }
 
-/// dwPort 原始值：高 16 位是端口号（网络字节序）
+/// dwPort 原始值：低 16 位是端口号（网络字节序）
 fn port_from_raw(raw: u32) -> u16 {
     ((raw >> 8) & 0xff | ((raw & 0xff) << 8)) as u16
 }
@@ -463,12 +491,42 @@ mod conn_tests {
 
     #[test]
     fn port_and_ip_format_valid() {
+        assert_eq!(ipv4_from_bytes([127, 0, 0, 1]), "127.0.0.1");
+        assert_eq!(ipv4_from_bytes([192, 168, 1, 10]), "192.168.1.10");
+        assert_eq!(port_from_raw(0x0000_5000), 80);
+        assert_eq!(port_from_raw(0x0000_BB01), 443);
+
         let conns = enumerate_connections().expect("连接枚举应成功");
         for c in conns.iter().take(10) {
             // 本地地址应为 "x.x.x.x:port" 格式
             assert!(c.local.contains('.') && c.local.contains(':'),
                 "地址格式：{}", c.local);
         }
+    }
+
+    #[test]
+    fn loopback_tcp_and_udp_match_exact_ip_port_and_pid() {
+        let tcp_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("绑定本地 TCP 失败");
+        let tcp_port = tcp_listener.local_addr().unwrap().port();
+        let udp_sock = std::net::UdpSocket::bind("127.0.0.1:0").expect("绑定本地 UDP 失败");
+        let udp_port = udp_sock.local_addr().unwrap().port();
+        let my_pid = std::process::id();
+
+        let conns = enumerate_connections().expect("连接枚举应成功");
+        let expected_tcp = format!("127.0.0.1:{tcp_port}");
+        let expected_udp = format!("127.0.0.1:{udp_port}");
+
+        assert!(
+            conns.iter().any(|c| c.proto == "TCP" && c.local == expected_tcp && c.state == "LISTEN" && c.pid == my_pid),
+            "应精确枚举到自身 TCP 监听 {expected_tcp} (PID {my_pid})"
+        );
+        assert!(
+            conns.iter().any(|c| c.proto == "UDP" && c.local == expected_udp && c.pid == my_pid),
+            "应精确枚举到自身 UDP 端点 {expected_udp} (PID {my_pid})"
+        );
+
+        drop(tcp_listener);
+        drop(udp_sock);
     }
 }
 
@@ -480,7 +538,7 @@ pub fn dns_cache_count() -> usize {
         #[repr(C)]
         struct DnsCacheEntry {
             next: *mut DnsCacheEntry,   // 链表指针
-            _psz_name: *const u16,      // 域名
+            psz_name: *mut u16,         // 域名（每个节点独立分配，须逐个 DnsFreeFlat）
             _w_type: u16,
             _w_data_length: u16,
             _dw_flags: u32,
@@ -490,6 +548,7 @@ pub fn dns_cache_count() -> usize {
             fn DnsGetCacheDataTable(pp_entry: *mut *mut DnsCacheEntry) -> i32;
             fn DnsFree(p_data: *mut core::ffi::c_void, free_type: u32);
         }
+        const DNS_FREE_FLAT: u32 = 0;
         let mut head: *mut DnsCacheEntry = std::ptr::null_mut();
         if DnsGetCacheDataTable(&mut head) == 0 {
             return 0;
@@ -498,10 +557,13 @@ pub fn dns_cache_count() -> usize {
         let mut cur = head;
         while !cur.is_null() {
             count += 1;
-            cur = (*cur).next;
+            let next = (*cur).next;
+            if !(*cur).psz_name.is_null() {
+                DnsFree((*cur).psz_name as *mut _, DNS_FREE_FLAT);
+            }
+            DnsFree(cur as *mut _, DNS_FREE_FLAT);
+            cur = next;
         }
-        // 释放链表（DNS_FREE_TYPE = 1 = DnsFreeFlat）
-        DnsFree(head as *mut _, 1);
         count
     }
 }
@@ -799,7 +861,8 @@ pub fn save_registry_key(root: &str, subkey: &str, target_path: &str) -> Result<
             return Err(format!("RegOpenKeyExW {root}{}{subkey} 失败", "\\"));
         }
 
-        // Step 3: RegSaveKeyExW 导出到文件
+        // Step 3: RegSaveKeyExW 导出到文件（目标已存在时 RegSaveKeyExW 会失败，先清理）
+        let _ = std::fs::remove_file(target_path);
         let target_w: Vec<u16> = target_path.encode_utf16().chain(std::iter::once(0)).collect();
         let ret = RegSaveKeyExW(hkey as _, target_w.as_ptr(), std::ptr::null(), REG_STANDARD_FORMAT);
         RegCloseKey(hkey as _);
@@ -960,12 +1023,14 @@ struct WbemClassObjVtbl {
     // Get 之后还有 20 个槽位（Put/Delete/…），全部未调用，无需占位（结构体布局只到已声明字段）
 }
 
-/// VARIANT ABI 兼容结构（x64：vt@0 + 3 保留 u16 + 8 字节联合体 = 16 字节）
+/// VARIANT ABI 兼容结构（x64：vt@0 + 3 保留 u16 + 16 字节联合体 = 24 字节，
+/// 避免 IWbemClassObject::Get / VariantClear 写入尾部 8 字节时发生栈越界）
 #[repr(C)]
 struct VarAbi {
     vt: u16,
     _reserved: [u16; 3],
-    val: u64, // VT_BSTR → *mut u16；VT_UNKNOWN → 接口指针
+    val: u64,  // VT_BSTR → *mut u16；VT_UNKNOWN → 接口指针
+    _val2: u64, // BRECORD 尾部指针槽，补齐至 sizeof(VARIANT) == 24
 }
 const VT_EMPTY: u16 = 0;
 const VT_BSTR: u16 = 8;
@@ -1015,7 +1080,7 @@ unsafe fn bstr_to_string(b: *mut u16) -> String {
 /// 读对象字符串属性（缺失/NULL → 空串）
 unsafe fn wmi_get_str(obj: *mut core::ffi::c_void, prop: &str) -> String {
     let wname: Vec<u16> = prop.encode_utf16().chain(std::iter::once(0)).collect();
-    let mut var = VarAbi { vt: VT_EMPTY, _reserved: [0; 3], val: 0 };
+    let mut var = VarAbi { vt: VT_EMPTY, _reserved: [0; 3], val: 0, _val2: 0 };
     VariantInit(&mut var);
     let hr = ((*vt::<WbemClassObjVtbl>(obj)).get)(
         obj, wname.as_ptr(), 0, &mut var as *mut _ as *mut core::ffi::c_void,
@@ -1034,7 +1099,7 @@ unsafe fn wmi_get_str(obj: *mut core::ffi::c_void, prop: &str) -> String {
 /// 取其 __RELPATH 还原为 `__EventFilter.Name="xxx"` 形式的绑定字符串
 unsafe fn wmi_get_ref(obj: *mut core::ffi::c_void, prop: &str) -> String {
     let wname: Vec<u16> = prop.encode_utf16().chain(std::iter::once(0)).collect();
-    let mut var = VarAbi { vt: VT_EMPTY, _reserved: [0; 3], val: 0 };
+    let mut var = VarAbi { vt: VT_EMPTY, _reserved: [0; 3], val: 0, _val2: 0 };
     VariantInit(&mut var);
     let hr = ((*vt::<WbemClassObjVtbl>(obj)).get)(
         obj, wname.as_ptr(), 0, &mut var as *mut _ as *mut core::ffi::c_void,
@@ -1158,12 +1223,32 @@ unsafe fn wmi_query_all() -> Result<Vec<WmiSubEntry>, String> {
             if hr < 0 || returned == 0 {
                 break; // 结束（WBEM_S_FALSE）或超时/出错——保留已取到的
             }
+            let cmd_tpl = wmi_get_str(obj, "CommandLineTemplate");
+            let exe_path = wmi_get_str(obj, "ExecutablePath");
+            let command_line = match (exe_path.is_empty(), cmd_tpl.is_empty()) {
+                (true, true) => String::new(),
+                (false, true) => exe_path,
+                (true, false) => cmd_tpl,
+                (false, false) => {
+                    if cmd_tpl.to_ascii_lowercase().contains(&exe_path.to_ascii_lowercase()) {
+                        cmd_tpl
+                    } else {
+                        format!("{exe_path} | {cmd_tpl}")
+                    }
+                }
+            };
+            let script_txt = wmi_get_str(obj, "ScriptText");
+            let script = if script_txt.is_empty() {
+                wmi_get_str(obj, "ScriptFileName")
+            } else {
+                script_txt
+            };
             let entry = WmiSubEntry {
                 class: wmi_get_str(obj, "__CLASS"),
                 name: wmi_get_str(obj, "Name"),
                 query: wmi_get_str(obj, "Query"),
-                command_line: wmi_get_str(obj, "CommandLineText"),
-                script: wmi_get_str(obj, "ScriptText"),
+                command_line,
+                script,
                 filter: wmi_get_ref(obj, "Filter"),
                 consumer: wmi_get_ref(obj, "Consumer"),
             };

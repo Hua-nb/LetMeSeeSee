@@ -84,12 +84,13 @@ impl Collector for OpenSaveCollector {
                         continue;
                     };
                     if let Some(items) = walk_items(&bytes) {
-                        let path = display_path(&assemble_path(
+                        let raw_path = assemble_path(
                             &items.iter().map(|i| i.name.clone()).collect::<Vec<_>>(),
-                        ));
-                        if path.is_empty() {
+                        );
+                        if raw_path.trim().is_empty() {
                             continue;
                         }
+                        let path = display_path(&raw_path);
                         // 存在性核验（用户底线：不存在的路径必须显式标注，绝不与
                         // 现存路径混排）。仅核验有盘符前缀的路径；UNC 不核验
                         // （网络查询可能阻塞）；「前缀未知」非完整路径不核验

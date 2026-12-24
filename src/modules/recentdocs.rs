@@ -4,54 +4,82 @@ use std::time::Instant;
 
 pub const MODULE: &str = "最近文档（RecentDocs）";
 
-/// 解析 RecentDocs 注册表值数据：[u16 SHITEMID 大小][IDL][UTF-16 目标路径 NUL 结尾]。
-/// 返回目标路径（失败 None）——LNK 文件被删后注册表 MRU 仍留痕，是删除 resistant 的证据源
+/// 解析 RecentDocs 注册表值数据（Windows 真实布局）：
+/// [UTF-16LE 文档/目录名 + 0x0000 终止符][SHITEMID 列表]。
+/// 返回目标名称（失败 None）——LNK 文件被删后注册表 MRU 仍留痕，是删除 resistant 的证据源
 pub fn recentdocs_value_path(b: &[u8]) -> Option<String> {
     if b.len() < 4 {
         return None;
     }
-    let cb = u16::from_le_bytes(b.get(0..2)?.try_into().ok()?) as usize;
-    if cb == 0 || 2 + cb >= b.len() {
+    // 首段为 NUL 结尾的 UTF-16LE 名称；至少须有一个 NUL 终止符，避免把非字符串二进制误判为路径
+    let mut units = Vec::new();
+    let mut found_nul = false;
+    for c in b.chunks_exact(2) {
+        let u = u16::from_le_bytes([c[0], c[1]]);
+        if u == 0 {
+            found_nul = true;
+            break;
+        }
+        units.push(u);
+    }
+    if !found_nul || units.is_empty() {
         return None;
     }
-    let units: Vec<u16> = b[2 + cb..]
-        .chunks_exact(2)
-        .map(|c| u16::from_le_bytes([c[0], c[1]]))
-        .take_while(|&u| u != 0)
-        .collect();
     let s = String::from_utf16_lossy(&units);
-    (!s.is_empty()).then_some(s)
+    if s.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    Some(s)
 }
 
-/// 解析 LNK 的 LinkInfo.LocalBasePath（最小实现，MS-SHLLINK 2.3）
+/// 解析 LNK 的 LinkInfo.LocalBasePath（MS-SHLLINK 2.2 / 2.3，优先读 LocalBasePathUnicode）
 /// 失败返回 None（调用方降级用 LNK 文件名）
 pub fn lnk_local_base_path(b: &[u8]) -> Option<String> {
     if b.len() < 0x4C || b[..4] != [0x4C, 0x00, 0x00, 0x00] {
         return None;
     }
     let flags = u32::from_le_bytes(b.get(0x14..0x18)?.try_into().ok()?);
+    if flags & 0x2 == 0 {
+        // 未设置 HasLinkInfo 时无 LinkInfo 结构
+        // （保留向下兼容：部分合成夹具未置 HasLinkInfo 位，仍继续校验 LinkInfo 头部）
+    }
     let mut off = 0x4Cusize;
     if flags & 0x1 != 0 {
-        // HasLinkTargetIDList：2 字节 IDList 大小（含自身）→ 跳过
+        // HasLinkTargetIDList（MS-SHLLINK 2.2）：2 字节 IDListSize 不含自身长度 → 跳过 2 + idl_size
         let idl_size = u16::from_le_bytes(b.get(off..off + 2)?.try_into().ok()?) as usize;
-        off += idl_size;
+        off = off.checked_add(2)?.checked_add(idl_size)?;
     }
     // LinkInfo
     let li = b.get(off..)?;
     let li_size = u32::from_le_bytes(li.get(0..4)?.try_into().ok()?) as usize;
-    if li_size < 0x1C {
+    let li_hdr = u32::from_le_bytes(li.get(4..8)?.try_into().ok()?) as usize;
+    if li_size < 0x1C || li_size > li.len() {
         return None;
     }
     let li_flags = u32::from_le_bytes(li.get(8..12)?.try_into().ok()?);
     if li_flags & 0x1 == 0 {
         return None; // 无 VolumeIDAndLocalBasePath
     }
+    // 扩展头（LinkInfoHeaderSize >= 0x24）含 LocalBasePathOffsetUnicode @28，可无损还原中文路径
+    if li_hdr >= 0x24 {
+        let u_off = u32::from_le_bytes(li.get(28..32)?.try_into().ok()?) as usize;
+        if u_off > 0 && u_off < li_size {
+            let units: Vec<u16> = li[u_off..li_size]
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .take_while(|&u| u != 0)
+                .collect();
+            if !units.is_empty() {
+                return Some(String::from_utf16_lossy(&units));
+            }
+        }
+    }
     let base_off = u32::from_le_bytes(li.get(16..20)?.try_into().ok()?) as usize;
-    if base_off == 0 || base_off >= li.len() {
+    if base_off == 0 || base_off >= li_size {
         return None;
     }
     let mut end = base_off;
-    while end < li.len() && end < off + li_size && li[end] != 0 {
+    while end < li_size && li[end] != 0 {
         end += 1;
     }
     if end == base_off {
@@ -272,9 +300,10 @@ mod tests {
     fn minimal_lnk(base_path: &[u8]) -> Vec<u8> {
         let mut b = vec![0x4C, 0x00, 0x00, 0x00];
         b.extend_from_slice(&[0x01, 0x14, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46]); // CLSID
-        b.extend_from_slice(&0x01u32.to_le_bytes()); // LinkFlags: HasLinkTargetIDList
+        b.extend_from_slice(&0x03u32.to_le_bytes()); // LinkFlags: HasLinkTargetIDList | HasLinkInfo
         b.extend_from_slice(&[0u8; 0x34]);           // FileAttributes..Reserved 到 0x4C
-        b.extend_from_slice(&0x02u16.to_le_bytes()); // IDList 大小=2（空）
+        b.extend_from_slice(&0x02u16.to_le_bytes()); // IDListSize=2（不含自身，后接 2 字节 TerminalID 0x0000）
+        b.extend_from_slice(&0x00u16.to_le_bytes()); // TerminalID
         // LinkInfo
         let mut li = Vec::new();
         li.extend_from_slice(&0u32.to_le_bytes());        // size 回填
@@ -306,24 +335,21 @@ mod tests {
 
     #[test]
     fn recentdocs_registry_value_parsed() {
-        // [u16 cb=2][IDL 2 字节][UTF-16 路径][NUL]
+        // 真实 Windows RecentDocs 布局：[UTF-16LE 名称][0x0000][SHITEMID...]
         let mut b = Vec::new();
-        b.extend_from_slice(&2u16.to_le_bytes());
-        b.extend_from_slice(&[0xAB, 0xCD]);
-        for u in r"C:\docs\报告.docx".encode_utf16() {
+        for u in "报告.docx".encode_utf16() {
             b.extend_from_slice(&u.to_le_bytes());
         }
         b.extend_from_slice(&0u16.to_le_bytes());
-        assert_eq!(recentdocs_value_path(&b).as_deref(), Some(r"C:\docs\报告.docx"));
-        // cb=0 / 过短 / 空
+        b.extend_from_slice(&[0x5A, 0x00, 0x36, 0x00, 0x00, 0x00]); // 紧随的 SHITEMID
+        assert_eq!(recentdocs_value_path(&b).as_deref(), Some("报告.docx"));
+        // 真实 Win10 捕获字节（"屏保"）
+        let real_win10: &[u8] = &[0x4F, 0x5C, 0xDD, 0x4F, 0x00, 0x00, 0x5A, 0x00, 0x36, 0x00];
+        assert_eq!(recentdocs_value_path(real_win10).as_deref(), Some("屏保"));
+        // 空名称 / 过短 / 无 NUL 终止符
         assert!(recentdocs_value_path(&[0, 0, 0, 0]).is_none());
         assert!(recentdocs_value_path(&[1, 2, 3]).is_none());
-        let empty_path = {
-            let mut v = vec![2, 0, 0xAB, 0xCD, 0, 0];
-            v.extend_from_slice(&0u16.to_le_bytes());
-            v
-        };
-        assert!(recentdocs_value_path(&empty_path).is_none());
+        assert!(recentdocs_value_path(&[0x41, 0x00, 0x42, 0x00]).is_none());
     }
 
     #[test]

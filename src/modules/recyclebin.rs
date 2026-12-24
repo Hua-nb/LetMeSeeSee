@@ -6,7 +6,6 @@
 //! 时间=真实删除时刻；可执行文件被删尤其值得关注（攻击者清理痕迹）。
 
 use crate::model::{ActivityEvent, Collector, ModuleResult, ModuleStatus, RawTable, Sev, Tag};
-use crate::timeutil::filetime_to_local;
 use std::time::Instant;
 
 pub const MODULE: &str = "回收站";
@@ -124,7 +123,7 @@ impl Collector for RecycleBinCollector {
                             chrono::Local
                                 .timestamp_millis_opt(m)
                                 .single()
-                                .map(|d| d.format("%Y-%m-%d %H:%M:%S.000").to_string())
+                                .map(|d| d.format("%Y-%m-%d %H:%M:%S%.3f").to_string())
                         })
                         .unwrap_or_else(|| "（无时间戳）".into());
                     let exec = is_executable(&path);

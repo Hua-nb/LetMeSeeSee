@@ -1,6 +1,6 @@
 /* Let me see see 前端：加载即扫描，真实数据来自 /api/scan。
    离线报告模式：导出的单文件 HTML 内嵌 window.__LMSS_REPORT__，
-   无服务运行也能完整交互（时间线/搜索/过滤/规则/进程树/导出 CSV·JSON） */
+   无服务运行也能完整交互（时间线/搜索/过滤/规则/进程树） */
 const OFFLINE_REPORT = typeof window.__LMSS_REPORT__ !== 'undefined';
 if (OFFLINE_REPORT) document.body.classList.add('offline');
 const TOKEN = OFFLINE_REPORT ? '' : (new URLSearchParams(location.search).get('t') || '');
@@ -90,8 +90,8 @@ function refreshMeta(total, ms){
   const host = REPORT.sysinfo?.hostname || '';
   document.getElementById('meta').innerHTML =
     `${OFFLINE_REPORT ? '📎 离线报告 · ' : ''}扫描完成 · ${total} 条记录${OFFLINE_REPORT ? '' : ' · ' + ms + 'ms'}` +
-    (asOf ? ` · 当前视图数据截至 ${asOf}` : '') +
-    (host ? ` · ${host}` : '');
+    (asOf ? ` · 当前视图数据截至 ${esc(asOf)}` : '') +
+    (host ? ` · ${esc(host)}` : '');
 }
 
 function fmtLocal(d){
@@ -265,10 +265,10 @@ function render(){
   const list = filtered();
   document.getElementById('tbody').innerHTML = list.map((r,i)=>`
     <tr class="row-normal ${r.sev && r.sev!=='none' ? 'sev-'+r.sev : ''}" data-i="${i}" data-time="${esc(r.time)}" data-desc="${esc(r.desc)}" data-info="${esc(r.info)}" title="点击展开完整内容与 ±10 秒关联事件">
-      <td class="time mono">${esc(r.time)}</td><td>${r.type}</td>
+      <td class="time mono">${esc(r.time)}</td><td>${esc(r.type)}</td>
       <td class="mono" title="${esc(r.desc)}">${esc(r.desc)}</td>
       <td class="info" title="${esc(r.info)}">${esc(r.info)}</td>
-      <td>${r.module}</td>
+      <td>${esc(r.module)}</td>
       <td>${sevChip(r.sev)}${(r.tags||[]).map(t=>`<span class="tag">${esc(t.text)}</span>`).join('')}</td>
     </tr>`).join('');
   // 点击行 → 展开完整描述/附加信息 + ±10 秒关联事件（攻击链上下文，demo）
@@ -317,31 +317,32 @@ function renderModules(){
   box.innerHTML = items.map(it=>{
     // 大类下的具体模块（缩进二级；带原表的模块点击进入原表视图）
     const subs = (it.mods || []).map(m=>`
-      <div class="mod-item mod-sub ${state.mod===m.module && state.tool!=='reg' ?'active':''}" data-mod="${esc(m.module)}" title="${esc(m.module)}：${m.count} 条（${m.status==='ok'?'正常':m.status==='warn'?'注意':'异常'}）">
+      <div class="mod-item mod-sub ${state.mod===m.module && !state.tool ?'active':''}" data-mod="${esc(m.module)}" title="${esc(m.module)}：${m.count} 条（${m.status==='ok'?'正常':m.status==='warn'?'注意':'异常'}）">
         <span class="dot ${m.status}"></span>
         <span class="m-name">${esc(m.module)}</span>
         <span class="m-count">${m.count}</span>
       </div>`).join('');
     // 现场快照组：进程树入口（取代已隐藏的进程现场模块，显示当前进程数）
     const treeEntry = it.key === '现场快照（进程/网络）' ? `
-      <div class="mod-item mod-sub mod-tree-entry" id="treeEntry" title="当前存活进程的父子树（扫描时刻快照）">
+      <div class="mod-item mod-sub mod-tree-entry ${state.tool==='tree'?'active':''}" id="treeEntry" title="当前存活进程的父子树（扫描时刻快照）">
         <span class="dot ok" style="background:#1a73e8"></span>
         <span class="m-name">🌲 进程树</span>
         <span class="m-count">${(REPORT.proc_tree && REPORT.proc_tree.nodes ? REPORT.proc_tree.nodes.length : '—')} 进程</span>
       </div>` : '';
     if (!it.mods) {
       return `
-    <div class="mod-item mod-group ${state.mod===it.key && state.tool!=='reg' ?'active':''}" data-mod="${esc(it.key)}" title="${esc(it.name)}">
+    <div class="mod-item mod-group ${state.mod===it.key && !state.tool ?'active':''}" data-mod="${esc(it.key)}" title="${esc(it.name)}">
       <span style="width:14px;flex-shrink:0"></span>
       <span class="dot ${it.status}"></span>
       <span class="m-name">${esc(it.name)}</span>
       <span class="m-count">${it.count}</span>
     </div>`;
     }
-    const activeInside = it.mods.some(m=>m.module===state.mod);
+    const activeInside = (!state.tool && it.mods.some(m=>m.module===state.mod))
+      || (state.tool === 'tree' && it.key === '现场快照（进程/网络）');
     const isCollapsed = collapsed.has(it.key) && !activeInside;
     return `
-    <div class="mod-item mod-group ${state.mod===it.key && state.tool!=='reg' ?'active':''}" data-mod="${esc(it.key)}" title="${esc(it.name)}：点击展开/收起">
+    <div class="mod-item mod-group ${state.mod===it.key && !state.tool ?'active':''}" data-mod="${esc(it.key)}" title="${esc(it.name)}：点击展开/收起">
       <span class="chev${isCollapsed?' collapsed':''}">${isCollapsed?'▸':'▾'}</span>
       <span class="dot ${it.status}"></span>
       <span class="m-name">${esc(it.name)}</span>
@@ -350,9 +351,7 @@ function renderModules(){
   }).join('');
   box.querySelectorAll('.mod-item[data-mod]').forEach(el=>{
     el.addEventListener('click', ()=>{
-      hideTreeMarks();
-      // 组行（带折叠箭头的）：整行点击只切换展开/收起，不做选中——
-      // 选中+切换并存会在单模块大类上造成"点了没反应"的歧义
+      // 组行（带折叠箭头的）：整行点击只切换展开/收起，不做选中或离开当前页
       if (el.querySelector('.chev')) {
         let s = new Set();
         try { s = new Set(JSON.parse(localStorage.getItem('lmss-collapsed-groups')||'[]')); } catch(err){}
@@ -364,6 +363,7 @@ function renderModules(){
       state.mod = el.dataset.mod;
       state.view = 'raw'; // 有原表的模块默认进原表视图；无原表自动落回时间线
       state.tool = null;
+      showTimelinePage();
       renderModules(); render(); renderModuleLog();
       refreshMeta(REPORT.events.length, 0); // 切模块时刷新"当前视图数据截至"
     });
@@ -387,6 +387,7 @@ function renderModules(){
   box.appendChild(tools);
   tools.addEventListener('click', ()=>{
     state.tool = state.tool === 'reg' ? null : 'reg'; // 再点一次收起
+    showTimelinePage();
     if (state.tool === 'reg'){ if (REG_PATH) regBrowse(REG_PATH); else regHome(); }
     renderModules(); render();
   });
@@ -505,8 +506,8 @@ function bindPicker(txt, pick, defTime){
 bindPicker(fromDT, document.getElementById('fromPick'), '00:00:00');
 bindPicker(toDT, document.getElementById('toPick'), '23:59:59');
 
-// 初始默认：今天全天（填入输入框，直观可见）
-rangeSel.value = 'today';
+// 初始默认：在线模式为今天全天；离线报告默认为全部（避免隔天打开看不到扫描当天记录）
+rangeSel.value = OFFLINE_REPORT ? 'all' : 'today';
 rangeSel.dispatchEvent(new Event('change'));
 document.addEventListener('keydown', e=>{
   if(e.ctrlKey && e.key.toLowerCase()==='q'){e.preventDefault();document.getElementById('q').focus()}
@@ -525,7 +526,12 @@ document.querySelectorAll('#mainTable thead th').forEach(th=>{
 });
 document.querySelectorAll('.tabs button').forEach(b=>{
   b.addEventListener('click', ()=>{
-    hideTreeMarks();
+    if (state.tool === 'tree') {
+      state.tool = null;
+      renderModules();
+    } else {
+      hideTreeMarks();
+    }
     document.querySelectorAll('.tabs button').forEach(x=>x.classList.remove('active'));
     document.querySelectorAll('.page').forEach(x=>x.classList.remove('active'));
     b.classList.add('active');
@@ -536,36 +542,13 @@ document.querySelectorAll('.tabs button').forEach(b=>{
 /* ---- 导出 ---- */
 function download(name, mime, content){
   const a = document.createElement('a');
-  a.href = URL.createObjectURL(new Blob([content], {type:mime}));
-  a.download = name; a.click(); URL.revokeObjectURL(a.href);
+  const url = URL.createObjectURL(new Blob([content], {type:mime}));
+  a.href = url;
+  a.download = name;
+  a.click();
+  // 大体积 HTML 报告延迟释放 Blob URL，避免部分浏览器尚未启动下载流就被提前回收
+  setTimeout(() => URL.revokeObjectURL(url), 10000);
 }
-function q(s){
-  // CSV 公式注入防护：证据内容攻击者可控，= + - @ 开头的单元格在 Excel 中
-  // 会被当公式执行——前置单引号使其始终按文本处理
-  s = String(s);
-  if(/^[=+\-@\t\r]/.test(s)) s = "'" + s;
-  return '"'+s.replace(/"/g,'""')+'"';
-}
-document.getElementById('btnCsv').onclick = ()=>{
-  const list = filtered();
-  const csv = '\uFEFF' + ['时间','动作类型','描述','附加信息','来源模块','可疑等级'].map(q).join(',')+'\n'
-    + list.map(r=>[r.time,r.type,r.desc,r.info,r.module,r.sev==='none'?'':r.sev].map(q).join(',')).join('\n');
-  download('LetMeSeeSee-时间线.csv','text/csv',csv);
-};
-document.getElementById('btnJson').onclick = ()=>download('LetMeSeeSee-时间线.json','application/json',JSON.stringify(filtered(),null,2));
-// 证据包：完整 ScanReport（时间线+原表+模块日志+规则命中+采集环境 sysinfo）
-// —— 出报告/归档用，比时间线导出多出全部模块原表与采集链要素
-document.getElementById('btnBundle').onclick = ()=>{
-  const bundle = {
-    ...REPORT,
-    events: REPORT.events, // 完整未过滤
-    export_time: new Date().toLocaleString('zh-CN', {hour12:false}),
-    exported_by: 'Let me see see v' + (REPORT.sysinfo?.tool_version || ''),
-  };
-  const name = 'LetMeSeeSee-证据包-' + (REPORT.sysinfo?.hostname || 'HOST') + '-' +
-    (REPORT.sysinfo?.scan_time || '').replace(/[-: ]/g,'').slice(0,14) + '.json';
-  download(name,'application/json',JSON.stringify(bundle,null,2));
-};
 
 // ---- 单文件交互式报告：界面+数据打包成一个离线 HTML ----
 // 隔离网场景：目标机现场导出 → 拷出 → 自己电脑双击即完整交互（时间线/搜索/
@@ -573,6 +556,10 @@ document.getElementById('btnBundle').onclick = ()=>{
 document.getElementById('btnInteractive').onclick = async ()=>{
   const meta = document.getElementById('meta');
   const old = meta.textContent;
+  if (!REPORT.sysinfo) {
+    meta.textContent = '请等待扫描完成后再导出交互式 HTML 报告';
+    return;
+  }
   meta.textContent = '正在生成交互式报告（内嵌全部数据，约几秒）…';
   try{
     const [html, js, css] = await Promise.all([
@@ -580,19 +567,24 @@ document.getElementById('btnInteractive').onclick = async ()=>{
       fetch('/app.js').then(r=>r.text()),
       fetch('/style.css').then(r=>r.text()),
     ]);
-    // 数据内嵌：JSON 字符串里的 "</" 转义为 "<\/"（JS 字符串合法转义，防 </script> 逃逸）。
-    // 注意替换串必须是 '<\\/'——写成 '<\/' 会求值成 '</' 变成空操作（曾致导出报告脚本被截断全坏）
-    const data = JSON.stringify(REPORT).replace(/<\//g, '<\\/');
+    // 数据内嵌：将 "<" 转为 Unicode 转义序列（JSON/JS 字符串合法转义），一次性阻断 </script> 与 HTML 注释双转义逃逸；
+    // 同时转义 U+2028/U+2029 行终止符。
+    const data = JSON.stringify(REPORT)
+      .replace(/</g, '\\u003c')
+      .replace(new RegExp(String.fromCharCode(0x2028), 'g'), '\\u2028')
+      .replace(new RegExp(String.fromCharCode(0x2029), 'g'), '\\u2029');
     const jsCode = js.replace(/<\/script/gi, '<\\/script');
     const host = REPORT.sysinfo?.hostname || 'HOST';
     const st = (REPORT.sysinfo?.scan_time || '').replace(/[-: ]/g,'').slice(0,14);
+    // 必须用回调函数做 replace：字符串形式会解析 data 中的 $' / $` / $& / $$ 特殊替换符，
+    // PowerShell 等证据含 $' 等字符时会把原始 HTML 拼进 JSON 字面量导致整段脚本报 SyntaxError
     const out = html
       .replace('<title>Let me see see</title>',
-               `<title>Let me see see 报告 · ${host} · ${REPORT.sysinfo?.scan_time || ''}</title>`)
+               () => `<title>Let me see see 报告 · ${esc(host)} · ${esc(REPORT.sysinfo?.scan_time || '')}</title>`)
       .replace('<link rel="stylesheet" href="style.css">',
-               '<style>' + css + '</style>')
+               () => '<style>' + css + '</style>')
       .replace('<script src="app.js"></script>',
-               '<script>window.__LMSS_REPORT__=' + data + ';</script><script>' + jsCode + '</script>');
+               () => '<script>window.__LMSS_REPORT__=' + data + ';</script><script>' + jsCode + '</script>');
     download(`LetMeSeeSee-交互式报告-${host}-${st}.html`, 'text/html', out);
     meta.textContent = old;
   }catch(e){
@@ -921,24 +913,37 @@ document.getElementById('treeSus').addEventListener('change', renderTree);
 const TREE_GROUP = '现场快照（进程/网络）';
 document.getElementById('btnTreeRefresh').addEventListener('click', ()=>scan(false, TREE_GROUP));
 
-// 进程树页显隐（无顶部页签，由侧边栏入口/刷新按钮驱动）
+// 进程树页 / 主内容页切换（侧边栏模块、注册表浏览器切回主内容页，避免停留在进程树/规则/溯源页无反应）
+function showTimelinePage(){
+  hideTreeMarks();
+  document.querySelectorAll('.tabs button').forEach(b=>b.classList.remove('active'));
+  document.querySelectorAll('.page').forEach(p=>p.classList.remove('active'));
+  const tlBtn = document.querySelector('.tabs button[data-tab="timeline"]');
+  if (tlBtn) tlBtn.classList.add('active');
+  document.getElementById('page-timeline').classList.add('active');
+}
 function showTreePage(){
+  state.tool = 'tree';
   document.querySelectorAll('.tabs button').forEach(b=>b.classList.remove('active'));
   document.querySelectorAll('.page').forEach(p=>p.classList.remove('active'));
   document.getElementById('page-tree').classList.add('active');
-  const te = document.getElementById('treeEntry');
-  if(te) te.classList.add('active');
+  renderModules();
 }
 function hideTreeMarks(){
   const te = document.getElementById('treeEntry');
   if(te) te.classList.remove('active');
 }
 
-// 头部显示版本号（单一来源：Cargo 包版本）
-OFFLINE_REPORT ? Promise.resolve(null) : fetch(`/api/version?t=${encodeURIComponent(TOKEN)}`)
-  .then(r => (r && r.ok) ? r.text() : '')
-  .then(v => { if (v) document.getElementById('brandVer').textContent = ' v' + v; })
-  .catch(() => {});
+// 头部显示版本号（在线取 /api/version，离线报告取内嵌 sysinfo.tool_version）
+if (OFFLINE_REPORT) {
+  const v = window.__LMSS_REPORT__?.sysinfo?.tool_version || '';
+  if (v) document.getElementById('brandVer').textContent = ' v' + v;
+} else {
+  fetch(`/api/version?t=${encodeURIComponent(TOKEN)}`)
+    .then(r => (r && r.ok) ? r.text() : '')
+    .then(v => { if (v) document.getElementById('brandVer').textContent = ' v' + v; })
+    .catch(() => {});
+}
 
 scan();
 

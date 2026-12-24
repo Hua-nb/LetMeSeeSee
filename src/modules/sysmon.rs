@@ -37,11 +37,16 @@ pub fn map_sysmon_event(record: &Value) -> Option<ActivityEvent> {
                 "Sysmon 进程创建",
                 image.to_string(),
                 format!(
-                    "命令行 {cmdline} · 父 {parent}{}{hashes} · Sysmon 1",
+                    "命令行 {cmdline} · 父 {parent}{}{} · Sysmon 1",
                     if user.is_empty() {
                         String::new()
                     } else {
                         format!(" · 用户 {user}")
+                    },
+                    if hashes.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" · {hashes}")
                     },
                 )
                 .trim_start_matches("命令行  · ")

@@ -96,8 +96,8 @@ pub fn map_security_event(record: &Value) -> Option<ActivityEvent> {
             let name = data_get(&data, "TaskName").unwrap_or("?");
             let action = if id == 4698 { "创建计划任务" } else { "更新计划任务" };
             let mut content = data_get(&data, "TaskContent").unwrap_or("").to_string();
-            if content.len() > 300 {
-                content = format!("{}…（截断）", &content[..300]);
+            if let Some((idx, _)) = content.char_indices().nth(300) {
+                content = format!("{}…（截断）", &content[..idx]);
             }
             Some(ActivityEvent::plain(
                 time,
@@ -238,8 +238,10 @@ pub fn detect_brute_success(
 
 /// "YYYY-MM-DD HH:MM:SS.mmm" + N 分钟（字符串时间运算，模块内自洽）
 fn time_plus_minutes(t: &str, mins: i64) -> String {
-    let Ok(dt) = chrono::NaiveDateTime::parse_from_str(&t[..19.min(t.len())], "%Y-%m-%d %H:%M:%S")
-    else {
+    let Some(head) = t.get(..19) else {
+        return t.to_string();
+    };
+    let Ok(dt) = chrono::NaiveDateTime::parse_from_str(head, "%Y-%m-%d %H:%M:%S") else {
         return t.to_string();
     };
     (dt + chrono::Duration::minutes(mins))
@@ -282,7 +284,7 @@ impl Collector for SecurityCollector {
             let tmp = std::env::temp_dir().join("LetMeSeeSee-Security.evtx");
             match crate::winapi::export_event_log(
                 CHANNEL,
-                Some("None"),
+                None,
                 tmp.to_string_lossy().as_ref(),
             )
             {
@@ -455,6 +457,15 @@ mod tests {
     fn maps_logon_failure() {
         let v = with_data(4625, &[("TargetUserName", " administrator"), ("LogonType", "3")]);
         assert_eq!(map_security_event(&v).unwrap().kind, "登录失败");
+    }
+
+    #[test]
+    fn task_xml_chinese_truncation_does_not_panic() {
+        let long_cn = "中文计划任务描述".repeat(100);
+        let v = with_data(4698, &[("TaskName", r"\TestTask"), ("TaskContent", &long_cn)]);
+        let e = map_security_event(&v).unwrap();
+        assert!(e.info.contains("…（截断）"));
+        assert_eq!(time_plus_minutes("（无时间戳）", 10), "（无时间戳）");
     }
 
     #[test]

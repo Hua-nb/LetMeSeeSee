@@ -44,7 +44,12 @@ pub fn parse_setupapi(text: &str) -> Vec<UsbInstall> {
         } else if let (Some(dev), Some(ts)) = (&pending, t.strip_prefix(">>>  Section start ")) {
             if is_usb_device(dev) && ts.len() >= 19 {
                 let e = agg.entry(dev.clone()).or_insert((ts.to_string(), ts.to_string(), 0));
-                e.1 = ts.to_string();
+                if ts < e.0.as_str() {
+                    e.0 = ts.to_string();
+                }
+                if ts > e.1.as_str() {
+                    e.1 = ts.to_string();
+                }
                 e.2 += 1;
             }
             pending = None;
@@ -153,13 +158,9 @@ impl Collector for UsbCollector {
         let mut events = Vec::new();
         let mut rows: Vec<Vec<String>> = Vec::new();
 
-        // 当前日志 + 归档（setupapi.dev.YYYYMMDD_*.log）：只读当前文件会漏掉
-        // 滚动归档前的早期接入历史
+        // 归档日志（setupapi.dev.YYYYMMDD_*.log，较早）在前，当前日志（最新）在后
         let inf_dir = std::path::Path::new(r"C:\Windows\inf");
         let mut log_files: Vec<std::path::PathBuf> = Vec::new();
-        if inf_dir.join("setupapi.dev.log").exists() {
-            log_files.push(inf_dir.join("setupapi.dev.log"));
-        }
         if let Ok(entries) = std::fs::read_dir(inf_dir) {
             let mut arch: Vec<_> = entries
                 .flatten()
@@ -173,6 +174,9 @@ impl Collector for UsbCollector {
                 .collect();
             arch.sort();
             log_files.extend(arch);
+        }
+        if inf_dir.join("setupapi.dev.log").exists() {
+            log_files.push(inf_dir.join("setupapi.dev.log"));
         }
         if log_files.is_empty() {
             logs.push("C:\\Windows\\inf 下无 setupapi.dev 日志".into());
@@ -299,6 +303,16 @@ mod tests {
         assert_eq!(sd.first, "2026/02/19 20:28:04.100");
         assert_eq!(sd.last, "2026/05/11 11:11:11.500");
         assert!(v.iter().all(|u| is_usb_device(&u.device)));
+        // 跨滚动归档乱序输入时也必须保证 first <= last
+        let rev = "\
+>>>  [Device Install - USBSTOR\\DISK&VEN__USB&PROD__X\\11223344]
+>>>  Section start 2026/05/11 11:11:11.500
+>>>  [Device Install - USBSTOR\\DISK&VEN__USB&PROD__X\\11223344]
+>>>  Section start 2026/02/19 20:28:04.100
+";
+        let vr = parse_setupapi(rev);
+        assert_eq!(vr[0].first, "2026/02/19 20:28:04.100");
+        assert_eq!(vr[0].last, "2026/05/11 11:11:11.500");
     }
 
     #[test]

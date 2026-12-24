@@ -24,13 +24,17 @@ fn is_default_hosts_entry(names: &[&str]) -> bool {
 pub fn parse_hosts_nondefault(text: &str) -> Vec<(String, Vec<String>, usize)> {
     let mut out = Vec::new();
     for (i, line) in text.lines().enumerate() {
-        let t = line.trim();
-        if t.is_empty() || t.starts_with('#') {
+        // 剥除行内注释（如 "127.0.0.1 localhost # loopback"）
+        let t = line.split('#').next().unwrap_or("").trim();
+        if t.is_empty() {
             continue;
         }
         let mut parts = t.split_whitespace();
         let Some(ip) = parts.next() else { continue };
         let names: Vec<String> = parts.map(|s| s.to_string()).collect();
+        if names.is_empty() {
+            continue;
+        }
         let refs: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
         if is_default_hosts_entry(&refs) {
             continue;
@@ -247,6 +251,15 @@ impl Collector for LiveNetCollector {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn hosts_inline_comments_ignored() {
+        let h = "127.0.0.1 localhost # loopback\n::1 localhost # ipv6\n10.0.0.1 evil.local # c2\n";
+        let hits = parse_hosts_nondefault(h);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].0, "10.0.0.1");
+        assert_eq!(hits[0].1, vec!["evil.local".to_string()]);
+    }
 
     #[test]
     fn hosts_parsing_filters_defaults_and_comments() {

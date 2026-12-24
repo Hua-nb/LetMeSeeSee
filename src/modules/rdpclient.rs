@@ -48,7 +48,8 @@ impl Collector for RdpClientCollector {
                 let friendly = read_string_value(HKEY::users(), &key, "")
                     .or_else(|_| read_string_value(HKEY::users(), &key, "FriendlyName"))
                     .unwrap_or_default();
-                let hint = read_string_value(HKEY::users(), &format!(r"{key}\UsernameHint"), "")
+                // UsernameHint 是 Servers\<target> 下的 REG_SZ 值（而非子键）
+                let hint = read_string_value(HKEY::users(), &key, "UsernameHint")
                     .unwrap_or_default();
                 let time = key_last_write(HKEY::users(), &key)
                     .unwrap_or_else(|| "（无时间戳）".into());

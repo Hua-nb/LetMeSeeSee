@@ -65,9 +65,9 @@ pub fn proc_flags(p: &ProcInfo) -> Vec<(&'static str, Sev)> {
     if crate::suspicion::is_lolbas(&p.path) || crate::suspicion::is_lolbas(&p.name) {
         out.push(("R-005", Sev::Yellow));
     }
-    // 混淆/下载参数（命令行参数本就是判定对象）
-    if crate::suspicion::cmdline_suspicious(&p.cmd).is_some() {
-        out.push(("R-003", Sev::Red));
+    // 混淆/下载参数（保留规则引擎返回的精确编号 R-002 / R-003）
+    if let Some(rid) = crate::suspicion::cmdline_suspicious(&p.cmd) {
+        out.push((rid, Sev::Red));
     }
     // 无路径的进程：常见于保护进程/驱动级隐藏（用户态进程正常都有可执行映像）
     if p.path.is_empty() {
@@ -214,9 +214,14 @@ impl Collector for LiveProcCollector {
                 let mut tags = Vec::new();
                 let mut max_sev = Sev::None;
                 for (rid, sev) in &flags {
+                    let rname = crate::suspicion::rule_name(rid);
                     tags.push(Tag {
                         sev: *sev,
-                        text: format!("{rid} {}", rid),
+                        text: if rname.is_empty() {
+                            (*rid).to_string()
+                        } else {
+                            format!("{rid} {rname}")
+                        },
                     });
                     if *sev > max_sev {
                         max_sev = *sev;
